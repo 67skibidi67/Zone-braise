@@ -4823,6 +4823,206 @@ lot(new T.BoxGeometry(1,.15,.012),bois,planches);lot(new T.BoxGeometry(.07,1.3,.
 const pts=[];for(let i=1;i<fil.length;i++)if(fil[i]&&fil[i-1])pts.push(fil[i-1],fil[i]);deco.add(new T.LineSegments(new T.BufferGeometry().setFromPoints(pts),fer));poser()};
 const om=$('o-map');if(om)om.style.display='none';cartes.length=1;cartes[0]={m:PLAN,ciel:0x9aa0a3,murs:['#fff','#fff','#fff']};charger(0);soleil.color.set(0xdfe4ea);soleil.intensity*=.9;
 lire('bag',P_BAG);lire('caisse',P_CAISSE);lire('baril',P_BARIL)}
+<script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script id="zb-peer-multiplayer">
+(() => {
+  const FRIENDS_KEY = 'zb_friends_v1';
+  let peer = null;
+  let myCode = '';
+  const conns = new Map(); // peerId -> DataConnection
+  let pendingInvite = null;
+
+  function getPseudo() {
+    const el = document.querySelector('#pseudo, #playerName, input[name="pseudo"], input[placeholder*="pseudo" i]');
+    return (el && el.value || localStorage.getItem('zb_pseudo') || 'Joueur').trim().slice(0, 20) || 'Joueur';
+  }
+
+  function loadFriends() {
+    try { return JSON.parse(localStorage.getItem(FRIENDS_KEY) || '[]'); } catch { return []; }
+  }
+  function saveFriends(list) {
+    localStorage.setItem(FRIENDS_KEY, JSON.stringify(list));
+  }
+
+  function setStatus(txt) {
+    const el = document.getElementById('zb-p2p-status');
+    if (el) el.textContent = txt;
+  }
+
+  function sendToAll(payload) {
+    for (const c of conns.values()) {
+      if (c && c.open) c.send(payload);
+    }
+  }
+
+  function bindConn(conn) {
+    conns.set(conn.peer, conn);
+    conn.on('open', () => {
+      renderPlayers();
+      conn.send({ type: 'hello', name: getPseudo(), code: myCode });
+    });
+    conn.on('data', (msg) => {
+      if (!msg || typeof msg !== 'object') return;
+      if (msg.type === 'hello') {
+        conn._name = msg.name || conn.peer;
+        renderPlayers();
+      } else if (msg.type === 'invite') {
+        pendingInvite = { from: msg.from || conn.peer, code: msg.code };
+        renderInvite();
+      } else if (msg.type === 'state') {
+        window.dispatchEvent(new CustomEvent('zb:remoteState', { detail: { from: conn.peer, state: msg.state } }));
+      }
+    });
+    conn.on('close', () => { conns.delete(conn.peer); renderPlayers(); });
+    conn.on('error', () => { conns.delete(conn.peer); renderPlayers(); });
+  }
+
+  function initPeer(customCode) {
+    if (typeof Peer === 'undefined') {
+      setStatus('PeerJS bloqué (CDN/réseau école)');
+      return;
+    }
+    if (peer) { peer.destroy(); conns.clear(); }
+    const clean = (customCode || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8);
+    peer = clean ? new Peer('ZB-' + clean) : new Peer();
+    setStatus('Connexion au relais...');
+
+    peer.on('open', (id) => {
+      myCode = id.replace(/^ZB-/, '');
+      const codeInput = document.getElementById('zb-p2p-mycode');
+      if (codeInput) codeInput.value = myCode;
+      setStatus('Prêt — Code : ' + myCode);
+      renderPlayers();
+    });
+
+    peer.on('connection', (conn) => bindConn(conn));
+    peer.on('error', (err) => {
+      setStatus('Erreur réseau : ' + (err && err.type ? err.type : 'connexion impossible'));
+    });
+  }
+
+  function joinCode(targetCode) {
+    if (!peer) initPeer();
+    const clean = (targetCode || '').trim().toUpperCase().replace(/^ZB-/, '');
+    if (!clean) return;
+    setStatus('Connexion à ' + clean + '...');
+    const conn = peer.connect('ZB-' + clean, { reliable: true });
+    bindConn(conn);
+  }
+
+  function renderPlayers() {
+    const el = document.getElementById('zb-p2p-players');
+    if (!el) return;
+    const names = [getPseudo() + ' (toi)'];
+    for (const [id, c] of conns.entries()) names.push(c._name || id);
+    el.textContent = 'Connectés (' + names.length + ') : ' + names.join(', ');
+  }
+
+  function renderFriends() {
+    const el = document.getElementById('zb-p2p-friends');
+    if (!el) return;
+    const list = loadFriends();
+    el.innerHTML = list.length ? list.map((f, i) => `
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:4px;margin:2px 0;">
+        <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${f.name} <code>${f.code}</code></span>
+        <span style="display:flex;gap:3px;">
+          <button data-fjoin="${f.code}" style="background:#2563eb;color:#fff;border:0;border-radius:4px;padding:2px 5px;cursor:pointer;">Rejoindre</button>
+          <button data-finv="${f.code}" style="background:#7c3aed;color:#fff;border:0;border-radius:4px;padding:2px 5px;cursor:pointer;">Inviter</button>
+          <button data-fdel="${i}" style="background:#7f1d1d;color:#fff;border:0;border-radius:4px;padding:2px 5px;cursor:pointer;">×</button>
+        </span>
+      </div>
+    `).join('') : '<div style="opacity:.7;">Aucun ami enregistré</div>';
+
+    el.querySelectorAll('[data-fjoin]').forEach(b => b.onclick = () => joinCode(b.dataset.fjoin));
+    el.querySelectorAll('[data-finv]').forEach(b => b.onclick = () => {
+      const target = 'ZB-' + b.dataset.finv;
+      if (!peer) initPeer();
+      const c = conns.get(target) || peer.connect(target, { reliable: true });
+      bindConn(c);
+      const sendInv = () => c.send({ type: 'invite', from: getPseudo(), code: myCode });
+      if (c.open) sendInv(); else c.on('open', sendInv);
+    });
+    el.querySelectorAll('[data-fdel]').forEach(b => b.onclick = () => {
+      const next = loadFriends();
+      next.splice(Number(b.dataset.fdel), 1);
+      saveFriends(next);
+      renderFriends();
+    });
+  }
+
+  function renderInvite() {
+    const el = document.getElementById('zb-p2p-invite');
+    if (!el) return;
+    if (!pendingInvite) { el.innerHTML = ''; return; }
+    el.innerHTML = `
+      <div style="margin-top:6px;padding:6px;border-radius:6px;background:rgba(124,58,237,.28);border:1px solid rgba(196,181,253,.5);">
+        Invitation de <b>${pendingInvite.from}</b> (code <code>${pendingInvite.code}</code>)
+        <div style="display:flex;gap:4px;margin-top:4px;">
+          <button id="zb-inv-ok" style="background:#16a34a;color:#fff;border:0;border-radius:4px;padding:2px 7px;cursor:pointer;">Rejoindre</button>
+          <button id="zb-inv-no" style="background:#4b5563;color:#fff;border:0;border-radius:4px;padding:2px 7px;cursor:pointer;">Ignorer</button>
+        </div>
+      </div>
+    `;
+    document.getElementById('zb-inv-ok').onclick = () => { joinCode(pendingInvite.code); pendingInvite = null; renderInvite(); };
+    document.getElementById('zb-inv-no').onclick = () => { pendingInvite = null; renderInvite(); };
+  }
+
+  function mountUI() {
+    if (document.getElementById('zb-p2p-box')) return;
+    const box = document.createElement('div');
+    box.id = 'zb-p2p-box';
+    box.style.cssText = 'position:fixed;left:12px;bottom:12px;z-index:99999;width:295px;background:rgba(15,18,24,.94);color:#f9fafb;border:1px solid rgba(255,255,255,.18);border-radius:10px;padding:10px;font:12px/1.35 system-ui,sans-serif;';
+    box.innerHTML = `
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+        <strong>Salon en ligne (GitHub Pages)</strong>
+        <button id="zb-p2p-min" style="background:#374151;color:#fff;border:0;border-radius:5px;padding:2px 7px;cursor:pointer;">—</button>
+      </div>
+      <div id="zb-p2p-body">
+        <div id="zb-p2p-status" style="margin-bottom:6px;color:#fbbf24;">Non connecté</div>
+        <div style="display:flex;gap:4px;margin-bottom:6px;">
+          <input id="zb-p2p-mycode" placeholder="Code salon (ex: ABCD)" style="flex:1;min-width:0;padding:4px 6px;border-radius:6px;border:1px solid #4b5563;background:#111827;color:#fff;">
+          <button id="zb-p2p-host" style="background:#ea580c;color:#fff;border:0;border-radius:6px;padding:4px 8px;cursor:pointer;">Créer</button>
+        </div>
+        <div style="display:flex;gap:4px;margin-bottom:6px;">
+          <input id="zb-p2p-joininput" placeholder="Code d'un pote" style="flex:1;min-width:0;padding:4px 6px;border-radius:6px;border:1px solid #4b5563;background:#111827;color:#fff;">
+          <button id="zb-p2p-joinbtn" style="background:#2563eb;color:#fff;border:0;border-radius:6px;padding:4px 8px;cursor:pointer;">Entrer</button>
+        </div>
+        <div id="zb-p2p-players" style="font-size:11px;opacity:.85;margin-bottom:6px;">Connectés (1) : toi</div>
+        <div style="display:flex;gap:4px;margin-bottom:4px;">
+          <input id="zb-fr-pseudo" placeholder="Pseudo ami" style="width:90px;padding:4px 6px;border-radius:6px;border:1px solid #4b5563;background:#111827;color:#fff;">
+          <input id="zb-fr-code" placeholder="Code ami" style="flex:1;min-width:0;padding:4px 6px;border-radius:6px;border:1px solid #4b5563;background:#111827;color:#fff;">
+          <button id="zb-fr-save" style="background:#16a34a;color:#fff;border:0;border-radius:6px;padding:4px 7px;cursor:pointer;">+</button>
+        </div>
+        <div id="zb-p2p-friends" style="max-height:85px;overflow:auto;"></div>
+        <div id="zb-p2p-invite"></div>
+      </div>
+    `;
+    document.body.appendChild(box);
+
+    document.getElementById('zb-p2p-min').onclick = () => {
+      const b = document.getElementById('zb-p2p-body');
+      b.style.display = b.style.display === 'none' ? '' : 'none';
+    };
+    document.getElementById('zb-p2p-host').onclick = () => initPeer(document.getElementById('zb-p2p-mycode').value);
+    document.getElementById('zb-p2p-joinbtn').onclick = () => joinCode(document.getElementById('zb-p2p-joininput').value);
+    document.getElementById('zb-fr-save').onclick = () => {
+      const name = document.getElementById('zb-fr-pseudo').value.trim();
+      const code = document.getElementById('zb-fr-code').value.trim().toUpperCase().replace(/^ZB-/, '');
+      if (!name || !code) return;
+      const list = loadFriends();
+      list.push({ name, code });
+      saveFriends(list);
+      document.getElementById('zb-fr-pseudo').value = '';
+      document.getElementById('zb-fr-code').value = '';
+      renderFriends();
+    };
+    renderFriends();
+  }
+
+  window.ZBNet = { sendState: (state) => sendToAll({ type: 'state', state }) };
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', mountUI);
+  else mountUI();
+})();
 </script>
 </body>
 </html>
